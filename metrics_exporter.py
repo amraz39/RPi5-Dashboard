@@ -1,7 +1,7 @@
 ############################################################################################################
 # Runs on RPi5
 #
-# v2.6
+# v2.8
 ############################################################################################################
 #
 # Metrics Exporter
@@ -27,12 +27,25 @@ import threading
 import time
 import json
 import re
+import logging
+import glob
+import os
+import select
+
+VERSION = "2.8"
+SAMPLE_INTERVAL = 3
+SSD_INTERVAL = 60
+DOCKER_STATE_INTERVAL = 6
+DOCKER_STATS_MAX_AGE = 15
+COMMAND_TIMEOUT = 2
+logging.basicConfig(level=logging.INFO)
+log = logging.getLogger(__name__)
 
 app = Flask(__name__)
 
 net_prev  = psutil.net_io_counters()
 disk_prev = psutil.disk_io_counters()
-t_prev    = time.time()
+t_prev    = time.monotonic()
 
 
 # ── Docker stats cache ────────────────────────────────────────────────────────
@@ -45,9 +58,34 @@ t_prev    = time.time()
 
 _docker_cache      = {}   # { name: {...container dict...} }
 _docker_cache_lock = threading.Lock()
+_docker_updated = {}
+_docker_running = False
 
 # Strip ANSI escape codes
 _ANSI_RE = re.compile(r'\x1b\[[0-9;]*[mABCDEFGHJKSTfhilmnprsu]')
+
+
+def _stream_lines(proc):
+    """Read bytes without blocking forever; restart a silent stream when needed."""
+    pending = b""
+    last_data = time.monotonic()
+    while True:
+        ready, _, _ = select.select([proc.stdout], [], [], 3)
+        if ready:
+            chunk = os.read(proc.stdout.fileno(), 65536)
+            if not chunk:
+                return
+            last_data = time.monotonic()
+            pending += chunk
+            if len(pending) > 1024 * 1024:
+                raise RuntimeError("Docker stream line too large")
+            while b"\n" in pending:
+                line, pending = pending.split(b"\n", 1)
+                yield line.decode("utf-8", errors="replace")
+        elif proc.poll() is not None:
+            return
+        elif _docker_running and time.monotonic() - last_data > DOCKER_STATS_MAX_AGE:
+            raise TimeoutError("Docker stats stream stalled")
 
 
 def _docker_stream_worker():
@@ -66,15 +104,15 @@ def _docker_stream_worker():
     ]
 
     while True:
+        proc = None
         try:
             proc = subprocess.Popen(
                 cmd,
                 stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                text=True
+                stderr=subprocess.DEVNULL
             )
 
-            for raw_line in proc.stdout:
+            for raw_line in _stream_lines(proc):
                 # Strip ANSI codes and whitespace
                 line = _ANSI_RE.sub("", raw_line).strip()
 
@@ -112,6 +150,7 @@ def _docker_stream_worker():
 
                     with _docker_cache_lock:
                         _docker_cache[name] = c
+                        _docker_updated[name] = time.monotonic()
 
                 except Exception as ex:
                     print("Docker stream parse error:", ex, repr(line))
@@ -120,8 +159,13 @@ def _docker_stream_worker():
 
         except Exception as e:
             print("Docker stream worker error:", e)
-
-        # Process died — wait and restart
+        finally:
+            if proc is not None:
+                if proc.poll() is None:
+                    proc.kill()
+                proc.wait()
+                if proc.stdout:
+                    proc.stdout.close()
         time.sleep(3)
 
 
@@ -152,7 +196,7 @@ def docker_container_states():
                 "--format", "{{.Names}}\t{{.State}}"
             ],
             text=True,
-            timeout=5
+            timeout=COMMAND_TIMEOUT
         )
 
         states = {}
@@ -216,24 +260,29 @@ def stopped_containers(states=None):
 
 def cpu_temp():
     try:
-        out = subprocess.check_output(["vcgencmd", "measure_temp"]).decode()
+        out = subprocess.check_output(["vcgencmd", "measure_temp"], timeout=COMMAND_TIMEOUT).decode()
         return float(out.split("=")[1].replace("'C\n", ""))
     except:
         return None
 
 
-def ssd_temp():
-    try:
-        out = subprocess.check_output(
-            ["sudo", "smartctl", "-a", "/dev/nvme0"], text=True
-        )
-        for line in out.splitlines():
-            line = line.strip()
-            if line.startswith("Temperature:"):
-                return int(line.split()[1])
-    except Exception as e:
-        print("SSD temp error:", e)
+def hwmon_value(sensor, value):
+    """Read a kernel hardware monitor without elevated privileges."""
+    for path in glob.glob("/sys/class/hwmon/hwmon*"):
+        try:
+            with open(os.path.join(path, "name")) as f:
+                if f.read().strip() != sensor:
+                    continue
+            with open(os.path.join(path, value)) as f:
+                return int(f.read().strip())
+        except (OSError, ValueError):
+            continue
     return None
+
+
+def ssd_temp():
+    value = hwmon_value("nvme", "temp1_input")
+    return round(value / 1000, 1) if value is not None else None
 
 
 def cpu_freq():
@@ -267,7 +316,7 @@ def throttle_flags():
       19 - soft temperature limit has occurred
     """
     try:
-        out = subprocess.check_output(["vcgencmd", "get_throttled"]).decode()
+        out = subprocess.check_output(["vcgencmd", "get_throttled"], timeout=COMMAND_TIMEOUT).decode()
         val = int(out.strip().split("=")[1], 16)
         return {
             "raw":                 hex(val),
@@ -351,81 +400,118 @@ def format_uptime(seconds):
 
 # ── Route ─────────────────────────────────────────────────────────────────────
 
-@app.route("/metrics")
-def metrics():
+# Sampling is independent of HTTP requests.
+_snapshot = None
+_snapshot_lock = threading.Lock()
+_ssd_value = None
+_ssd_lock = threading.Lock()
+
+
+def _ssd_worker():
+    global _ssd_value
+    while True:
+        value = ssd_temp()
+        with _ssd_lock:
+            _ssd_value = value
+        time.sleep(SSD_INTERVAL)
+
+
+def _collect_metrics(states):
     global net_prev, disk_prev, t_prev
-
-    now = time.time()
-    dt  = max(now - t_prev, 1)
-
-    net  = psutil.net_io_counters()
+    now = time.monotonic()
+    dt = max(now - t_prev, 0.001)
+    net = psutil.net_io_counters()
     disk = psutil.disk_io_counters()
 
-    rx = (net.bytes_recv   - net_prev.bytes_recv)   / dt
-    tx = (net.bytes_sent   - net_prev.bytes_sent)   / dt
-    rd = (disk.read_bytes  - disk_prev.read_bytes)  / dt
-    wr = (disk.write_bytes - disk_prev.write_bytes) / dt
+    def rate(current, previous, field):
+        if current is None or previous is None:
+            return None
+        return round(max(0, getattr(current, field) - getattr(previous, field)) / dt / 1024 / 1024, 2)
 
-    net_prev  = net
-    disk_prev = disk
-    t_prev    = now
-
-    # Docker stats provides resource values, but its stream/cache is NOT
-    # authoritative for whether a container is still running.
-    #
-    # Always reconcile the cache against Docker's current container state.
-    # This is what prevents a stopped/disabled container from remaining
-    # falsely marked as "running" because its last stats entry is cached.
-    states = docker_container_states()
-
+    rx, tx = rate(net, net_prev, "bytes_recv"), rate(net, net_prev, "bytes_sent")
+    rd, wr = rate(disk, disk_prev, "read_bytes"), rate(disk, disk_prev, "write_bytes")
+    net_prev, disk_prev, t_prev = net, disk, now
+    containers, stale = [], []
     with _docker_cache_lock:
-        if states is None:
-            # Docker state could not be queried. Do not trust stale cached
-            # "running" entries, because that could falsely report containers
-            # as online.
-            running = []
-            stopped = []
-        else:
-            # Remove every cached container that is no longer running.
+        if states is not None:
             for name in list(_docker_cache):
                 if states.get(name) != "running":
-                    del _docker_cache[name]
+                    _docker_cache.pop(name, None)
+                    _docker_updated.pop(name, None)
+            for name, state in states.items():
+                if state == "running":
+                    entry = _docker_cache.get(name)
+                    if entry and now - _docker_updated.get(name, 0) <= DOCKER_STATS_MAX_AGE:
+                        containers.append(entry.copy())
+                    else:
+                        stale.append(name)
+                        containers.append({"name": name, "status": "running", "cpu": 0,
+                                           "mem_perc": 0, "mem_used": "\u2014", "mem_limit": "\u2014",
+                                           "net_io": "\u2014", "block_io": "\u2014"})
+            containers.extend(stopped_containers(states))
+    with _ssd_lock:
+        ssd = _ssd_value
+    memory = psutil.virtual_memory()
+    disk_usage = psutil.disk_usage("/")
+    swap = psutil.swap_memory()
+    try:
+        load = list(os.getloadavg())
+    except (AttributeError, OSError):
+        load = None
+    return {
+        "system_extra": {"ram_available_bytes": memory.available, "swap_percent": swap.percent,
+                         "disk_free_bytes": disk_usage.free, "load_average": load,
+                         "fan_rpm": hwmon_value("pwmfan", "fan1_input")},
+        "cpu": psutil.cpu_percent(), "cpu_temp": cpu_temp(), "cpu_freq_mhz": cpu_freq(),
+        "cpu_cores": per_core_cpu(), "ram": memory.percent,
+        "ssd_temp": ssd, "disk_used": disk_usage.percent,
+        "disk_read": rd, "disk_write": wr, "net_rx": rx, "net_tx": tx,
+        "uptime": format_uptime(time.time() - psutil.boot_time()),
+        "throttle": throttle_flags(), "wifi": wifi_signal(), "docker": containers,
+        "exporter": {"version": VERSION, "sampled_at": time.time(),
+                     "docker_state_available": states is not None, "docker_stats_stale": stale},
+    }
 
-            # Only containers that Docker currently reports as running may
-            # come from the docker stats cache.
-            running = [
-                c for c in _docker_cache.values()
-                if states.get(c.get("name")) == "running"
-            ]
 
-            stopped = stopped_containers(states)
-
-    all_containers = running + stopped
-
-    return jsonify({
-        # ── Core ──────────────────────────────────────────
-        "cpu":          psutil.cpu_percent(),
-        "cpu_temp":     cpu_temp(),
-        "cpu_freq_mhz": cpu_freq(),
-        "cpu_cores":    per_core_cpu(),
-        "ram":          psutil.virtual_memory().percent,
-        "ssd_temp":     ssd_temp(),
-        "disk_used":    psutil.disk_usage("/").percent,
-        "disk_read":    round(rd / 1024 / 1024, 2),
-        "disk_write":   round(wr / 1024 / 1024, 2),
-        "net_rx":       round(rx / 1024 / 1024, 2),
-        "net_tx":       round(tx / 1024 / 1024, 2),
-
-        # ── Extended ──────────────────────────────────────
-        "uptime":       format_uptime(time.time() - psutil.boot_time()),
-        "throttle":     throttle_flags(),
-        "wifi":         wifi_signal(),
-        "docker":       all_containers,
-    })
+def _sampler_worker():
+    global _snapshot, _docker_running
+    states = None
+    next_docker = 0
+    psutil.cpu_percent()
+    psutil.cpu_percent(percpu=True)
+    while True:
+        start = time.monotonic()
+        try:
+            if start >= next_docker:
+                states = docker_container_states()
+                _docker_running = bool(states and any(state == "running" for state in states.values()))
+                next_docker = time.monotonic() + DOCKER_STATE_INTERVAL
+            result = _collect_metrics(states)
+            with _snapshot_lock:
+                _snapshot = result
+        except Exception:
+            log.exception("Metrics sampling failed")
+        time.sleep(max(0.1, SAMPLE_INTERVAL - (time.monotonic() - start)))
 
 
-# ── Startup ───────────────────────────────────────────────────────────────────
+@app.route("/metrics")
+def metrics():
+    with _snapshot_lock:
+        snapshot = _snapshot
+    if snapshot is None:
+        return jsonify({"error": "Metrics are not ready"}), 503
+    return jsonify(snapshot)
 
-_start_docker_stream()
 
-app.run(host="0.0.0.0", port=8765)
+def start_background_workers():
+    _start_docker_stream()
+    threading.Thread(target=_ssd_worker, daemon=True, name="ssd-sampler").start()
+    threading.Thread(target=_sampler_worker, daemon=True, name="metrics-sampler").start()
+
+
+if os.environ.get("METRICS_EXPORTER_WSGI") == "1":
+    start_background_workers()
+
+if __name__ == "__main__":
+    start_background_workers()
+    app.run(host="0.0.0.0", port=8765, use_reloader=False)

@@ -1,7 +1,7 @@
 ############################################################################################################
 # Runs on Windows PC
 #
-# v2.4
+# v2.6
 ############################################################################################################
 #
 # RPi5 Dashboard
@@ -183,6 +183,11 @@ class ArcGauge(QWidget):
         p.setPen(QPen(CARD_BDR, 7, Qt.SolidLine, Qt.FlatCap))
         p.drawArc(rect, 180 * 16, -180 * 16)
 
+        if self.value is None:
+            p.setPen(QPen(TEXT_PRI))
+            p.setFont(QFont("Segoe UI", 10, QFont.Bold))
+            p.drawText(QRectF(0, cy - 16, w, 18), Qt.AlignHCenter | Qt.AlignVCenter, "\u2014")
+            return
         span = (self.value / self.max_val) * 180
         p.setPen(QPen(self._color(), 7, Qt.SolidLine, Qt.FlatCap))
         p.drawArc(rect, 180 * 16, int(-span * 16))
@@ -366,6 +371,14 @@ class MetricCard(QFrame):
         self.spark.push(raw)
         self.dot.setStyleSheet("font-size:9px; color:#22c55e; background:transparent;")
 
+    def set_unavailable(self):
+        self.val_lbl.setText("\u2014")
+        self.val_lbl.setStyleSheet("font-size:26px; font-weight:700; color:#94a3b8; background:transparent;")
+        self.dot.setStyleSheet("font-size:9px; color:#f59e0b; background:transparent;")
+        if self.gauge:
+            self.gauge.value = None
+            self.gauge.update()
+
     def set_offline(self):
         self.val_lbl.setText("—")
         self.val_lbl.setStyleSheet(
@@ -399,9 +412,10 @@ class InfoTile(QFrame):
         lay.setSpacing(4)
 
         hdr = QHBoxLayout()
-        ilbl = QLabel(icon)
-        ilbl.setStyleSheet("font-size:15px; color:#38bdf8; background:transparent;")
-        hdr.addWidget(ilbl)
+        if icon:
+            ilbl = QLabel(icon)
+            ilbl.setStyleSheet("font-size:15px; color:#38bdf8; background:transparent;")
+            hdr.addWidget(ilbl)
         tlbl = QLabel(title.upper())
         tlbl.setStyleSheet(
             "font-size:9px; letter-spacing:2px; color:#64748b; "
@@ -652,7 +666,12 @@ class DockerTable(QFrame):
         hdr_h = self.table.horizontalHeader().height()
         self.table.setFixedHeight(hdr_h + row_h)
 
-    def update_containers(self, containers: list):
+    def update_containers(self, containers: list, available=True, stale=None):
+        stale = set(stale or [])
+        if not available:
+            self.clear()
+            self.count_lbl.setText("Docker unavailable")
+            return
         running = [c for c in containers if c.get("status") == "running"]
         stopped = [c for c in containers if c.get("status") != "running"]
         self.count_lbl.setText(f"▶ {len(running)} running  ■ {len(stopped)} stopped")
@@ -670,14 +689,15 @@ class DockerTable(QFrame):
             s.setForeground(QColor("#22c55e" if is_running else "#ef4444"))
             self.table.setItem(row, 1, s)
 
+            stats_available = is_running and c.get("name") not in stale
             cpu_val = c.get("cpu", 0)
-            ci = QTableWidgetItem(f"{cpu_val:.1f}%" if is_running else "—")
+            ci = QTableWidgetItem(f"{cpu_val:.1f}%" if stats_available else "—")
             ci.setForeground(QColor("#ef4444" if cpu_val > 80 else
                                     "#f59e0b" if cpu_val > 50 else "#f1f5f9"))
             self.table.setItem(row, 2, ci)
 
             mem_val = c.get("mem_perc", 0)
-            mi = QTableWidgetItem(f"{mem_val:.1f}%" if is_running else "—")
+            mi = QTableWidgetItem(f"{mem_val:.1f}%" if stats_available else "—")
             mi.setForeground(QColor("#ef4444" if mem_val > 80 else
                                     "#f59e0b" if mem_val > 50 else "#f1f5f9"))
             self.table.setItem(row, 3, mi)
@@ -856,6 +876,21 @@ class Dashboard(QWidget):
         info_row.addWidget(self.wifi_tile)
         root.addLayout(info_row)
 
+        root.addWidget(section_label("SYSTEM RESOURCES"))
+        extra_row = QHBoxLayout()
+        extra_row.setSpacing(10)
+        self.extra_tiles = {
+            "fan": InfoTile("Fan Speed", ""),
+            "available_ram": InfoTile("Available RAM", ""),
+            "swap": InfoTile("Swap Used", ""),
+            "disk_free": InfoTile("Disk Free", ""),
+            "load": InfoTile("Load Average", ""),
+        }
+        self.extra_tiles["load"].setToolTip("Average runnable or waiting processes over 1, 5 and 15 minutes")
+        for tile in self.extra_tiles.values():
+            extra_row.addWidget(tile)
+        root.addLayout(extra_row)
+
         root.addWidget(section_label("DISK & NETWORK I/O"))
         io_grid = QGridLayout()
         io_grid.setSpacing(10)
@@ -897,18 +932,21 @@ class Dashboard(QWidget):
         self.header.set_online(True)
 
         mapping = {
-            "cpu":        d.get("cpu", 0),
-            "cpu_temp":   d.get("cpu_temp", 0),
-            "ssd_temp":   d.get("ssd_temp", 0),
-            "ram":        d.get("ram", 0),
-            "disk_used":  d.get("disk_used", 0),
-            "disk_read":  d.get("disk_read", 0),
-            "disk_write": d.get("disk_write", 0),
-            "net_rx":     d.get("net_rx", 0),
-            "net_tx":     d.get("net_tx", 0),
+            "cpu":        d.get("cpu"),
+            "cpu_temp":   d.get("cpu_temp"),
+            "ssd_temp":   d.get("ssd_temp"),
+            "ram":        d.get("ram"),
+            "disk_used":  d.get("disk_used"),
+            "disk_read":  d.get("disk_read"),
+            "disk_write": d.get("disk_write"),
+            "net_rx":     d.get("net_rx"),
+            "net_tx":     d.get("net_tx"),
         }
         for key, val in mapping.items():
-            self.tiles[key].update_value(float(val or 0))
+            if val is None:
+                self.tiles[key].set_unavailable()
+            else:
+                self.tiles[key].update_value(float(val))
 
         # Per-core sparklines
         cores = d.get("cpu_cores", [])
@@ -952,7 +990,29 @@ class Dashboard(QWidget):
         else:
             self.wifi_tile.clear()
 
-        self.docker_table.update_containers(d.get("docker", []))
+        extra = d.get("system_extra") or {}
+        fan = extra.get("fan_rpm")
+        ram_available = extra.get("ram_available_bytes")
+        swap = extra.get("swap_percent")
+        disk_free = extra.get("disk_free_bytes")
+        load = extra.get("load_average")
+        values = {
+            "fan": f"{fan:,.0f} RPM" if isinstance(fan, (int, float)) else None,
+            "available_ram": f"{ram_available / (1024 ** 3):.2f} GiB" if isinstance(ram_available, (int, float)) else None,
+            "swap": f"{swap:.1f}%" if isinstance(swap, (int, float)) else None,
+            "disk_free": f"{disk_free / (1024 ** 3):.2f} GiB" if isinstance(disk_free, (int, float)) else None,
+            "load": " / ".join(f"{value:.2f}" for value in load) + "\n1 / 5 / 15 min" if isinstance(load, (list, tuple)) and len(load) == 3 and all(isinstance(value, (int, float)) for value in load) else None,
+        }
+        for key, value in values.items():
+            if value is None:
+                self.extra_tiles[key].clear()
+            else:
+                self.extra_tiles[key].set_text(value)
+
+        exporter = d.get("exporter", {})
+        self.docker_table.update_containers(
+            d.get("docker", []), exporter.get("docker_state_available", True),
+            exporter.get("docker_stats_stale", []))
 
     def _on_fail(self):
         self.header.set_online(False)
@@ -962,6 +1022,8 @@ class Dashboard(QWidget):
         self.freq_tile.clear()
         self.throttle_tile.clear()
         self.wifi_tile.clear()
+        for tile in self.extra_tiles.values():
+            tile.clear()
         self.docker_table.clear()
 
     def _on_host_change(self, idx: int):
@@ -972,12 +1034,15 @@ class Dashboard(QWidget):
         self.freq_tile.clear()
         self.throttle_tile.clear()
         self.wifi_tile.clear()
+        for tile in self.extra_tiles.values():
+            tile.clear()
         self.docker_table.clear()
         self._trigger_fetch()
 
 
-app = QApplication(sys.argv)
-app.setFont(QFont("Segoe UI", 10))
-w = Dashboard()
-w.show()
-app.exec()
+if __name__ == "__main__":
+    app = QApplication(sys.argv)
+    app.setFont(QFont("Segoe UI", 10))
+    w = Dashboard()
+    w.show()
+    app.exec()

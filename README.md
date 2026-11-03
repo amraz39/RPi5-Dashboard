@@ -14,6 +14,7 @@ A real-time system monitoring dashboard for Raspberry Pi 5 (and compatible SBCs)
 - **Arc gauges** with colour-coded thresholds (green → amber → red)
 - **Sparkline history graphs** — 60-second rolling window per metric
 - **Docker container table** — running/stopped status, CPU %, memory %, net I/O, block I/O
+- **System resources** - fan RPM, available RAM, swap usage, free disk space, and 1/5/15-minute load averages (requires exporter v2.8 or later)
 - **System info strip** — uptime, CPU frequency, throttle/undervoltage flags
 - **WiFi signal strength** — 4-bar indicator with dBm and quality %
 - **Multi-host support** — switch between multiple Pis via a dropdown
@@ -44,7 +45,7 @@ rpi5-dashboard/
 | Python 3.9+ | pre-installed on Raspberry Pi OS |
 | flask | `pip3 install flask` |
 | psutil | `pip3 install psutil` |
-| smartmontools | `sudo apt install smartmontools` |
+| gunicorn | `sudo apt install gunicorn` (for the systemd service) |
 | Docker (optional) | [docs.docker.com](https://docs.docker.com/engine/install/raspberry-pi-os/) |
 
 ### Desktop client (Windows/Linux/macOS)
@@ -68,6 +69,7 @@ cd /home/ptut/rpi-dashboard
 
 # Install dependencies
 pip3 install flask psutil
+sudo apt install gunicorn
 
 # Test run
 python3 -u metrics_exporter.py
@@ -186,16 +188,9 @@ python rpi5_dashboard.py
 
 ### 4 — Build a Standalone EXE (Windows, optional)
 
-```bash
-pip install pyinstaller
-
-pyinstaller --onefile --windowed --icon=RPi.ico ^
-  --paths=".venv\Lib\site-packages" ^
-  --hidden-import=PySide6.QtCore ^
-  --hidden-import=PySide6.QtWidgets ^
-  --collect-all charset_normalizer ^
-  --collect-all PySide6 ^
-  rpi5_dashboard.py
+```powershell
+python -m pip install pyinstaller
+python -m PyInstaller --onefile --windowed --icon=RPi.ico rpi5_dashboard.py
 ```
 
 The compiled binary is output to `dist/rpi5_dashboard.exe`. Place `config.json` in the same directory as the EXE before running.
@@ -246,6 +241,20 @@ The exporter exposes a single endpoint:
 ```
 GET http://<pi-ip>:8765/metrics
 ```
+
+As of exporter v2.8, system metrics are sampled approximately every 3 seconds,
+Docker container states every 6 seconds, and SSD temperature every 60 seconds.
+Requests read the latest snapshot rather than starting collection. The optional
+`exporter` object reports the version, snapshot time, Docker state availability,
+and names whose Docker resource statistics are stale. While a running container's
+statistics are stale, its numeric values are displayed as zero for compatibility;
+check `docker_stats_stale` before interpreting those values. The dashboard v2.5
+displays unavailable readings as a dash. Additional `system_extra` fields report
+free disk space, available RAM, swap use, load averages and fan RPM when available;
+dashboard v2.6 displays these in the System Resources section.
+The service uses one Gunicorn worker with threads; additional worker processes
+would each start their own sampler. The first request may
+receive HTTP 503 briefly while the initial snapshot is collected.
 
 Example response:
 
@@ -310,10 +319,8 @@ PyInstaller is running outside the venv. Use the full venv path:
 or ensure the venv is activated (`(.venv)` visible in the prompt).
 
 **`ssd_temp` always null**
-`smartctl` requires sudo. Either run the exporter as root (not recommended) or add a sudoers rule:
-```bash
-echo "ptut ALL=(ALL) NOPASSWD: /usr/bin/smartctl" | sudo tee /etc/sudoers.d/smartctl
-```
+The exporter reads the NVMe temperature from Linux hwmon without sudo. If the
+kernel does not expose an NVMe temperature sensor, the value is unavailable.
 
 **Docker stats not appearing**
 The user running the exporter must be in the `docker` group:
