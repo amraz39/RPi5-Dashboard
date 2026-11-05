@@ -20,6 +20,7 @@ A real-time system monitoring dashboard for Raspberry Pi 5 (and compatible SBCs)
 - **Multi-host support** — switch between multiple Pis via a dropdown
 - **Threshold alerts** — configurable warn/danger levels per metric in `config.json`
 - **Non-blocking UI** — all HTTP fetches run in background threads; the UI never freezes
+- **HTTPS support** — optional TLS termination with self-signed certs (via nginx)
 - **Auto-start on boot** via systemd
 
 ---
