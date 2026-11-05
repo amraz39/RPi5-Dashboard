@@ -17,3 +17,4 @@ dist/
 blynk_history_*.csv
 *.service
 config.json
+*.SAMPLE

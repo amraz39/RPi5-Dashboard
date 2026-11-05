@@ -39,6 +39,7 @@ if not HOSTS:
         "label": cfg["rpi"].get("label", cfg["rpi"]["host"]),
         "host":  cfg["rpi"]["host"],
         "port":  cfg["rpi"]["port"],
+        "protocol": cfg["rpi"].get("protocol", "http"),
     }]
 
 REFRESH_MS = cfg["rpi"]["refresh_seconds"] * 1000
@@ -913,7 +914,10 @@ class Dashboard(QWidget):
 
     def _current_url(self):
         h = HOSTS[self._host_idx]
-        return f"http://{h['host']}:{h['port']}/metrics"
+        protocol = h.get("protocol", "http").lower()
+        if protocol not in ("http", "https"):
+            raise ValueError("Host protocol must be http or https")
+        return f"{protocol}://{h['host']}:{h['port']}/metrics"
 
     def _trigger_fetch(self):
         if self._thread and self._thread.isRunning():
