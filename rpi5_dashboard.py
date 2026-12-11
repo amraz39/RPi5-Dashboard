@@ -17,6 +17,12 @@ import sys
 import json
 import collections
 import requests
+import time
+import datetime
+import os
+import tempfile
+import recovery_setup
+import recovery_identity
 
 from PySide6.QtCore import Qt, QTimer, QRectF, QPointF, QThread, Signal, QObject
 from PySide6.QtGui import (
@@ -27,7 +33,7 @@ from PySide6.QtWidgets import (
     QApplication, QWidget, QLabel, QGridLayout,
     QVBoxLayout, QHBoxLayout, QSizePolicy, QFrame,
     QComboBox, QScrollArea, QTableWidget, QTableWidgetItem,
-    QHeaderView, QAbstractItemView
+    QHeaderView, QAbstractItemView, QPushButton, QMessageBox, QFileDialog, QInputDialog
 )
 
 # ── Config ────────────────────────────────────────────────────────────────────
@@ -84,7 +90,7 @@ ICONS = {
 # ── Background fetch worker ───────────────────────────────────────────────────
 class Fetcher(QObject):
     result = Signal(dict)
-    failed = Signal()
+    failed = Signal(str)
 
     def __init__(self, url):
         super().__init__()
@@ -92,11 +98,105 @@ class Fetcher(QObject):
 
     def fetch(self):
         try:
-            data = requests.get(self.url, timeout=3).json()
+            response = requests.get(self.url, timeout=3)
+            response.raise_for_status()
+            data = response.json()
             self.result.emit(data)
         except Exception as ex:
             print("Fetch error:", ex)
-            self.failed.emit()
+            self.failed.emit(type(ex).__name__ + ': ' + str(ex))
+
+
+class Rebooter(QObject):
+    finished = Signal(str)
+
+    def __init__(self, config):
+        super().__init__()
+        self.config = config
+
+    def run(self):
+        try:
+            c = self.config
+            response = recovery_identity.verified_request('POST', c['url'], c, timeout=8)
+            if response.status_code != 202:
+                raise ValueError(f'Server returned HTTP {response.status_code}')
+            self.finished.emit('Reboot request accepted. Verify that uptime resets; acceptance does not guarantee reboot.')
+        except Exception as exc:
+            self.finished.emit(f'Reboot request failed: {exc}')
+
+
+class RecoveryProbe(QObject):
+    finished = Signal(int, str, str)
+
+    def __init__(self, host_idx, host, profiles):
+        super().__init__()
+        self.host_idx, self.host, self.profiles = host_idx, host, profiles
+
+    def run(self):
+        try:
+            match, error = recovery_identity.identify(self.host, self.profiles)
+            if match:
+                name = match.get('device_name', 'Pi')
+                self.finished.emit(self.host_idx, 'ok', f"Verified {name}, device ID {match['device_id'][:12]}; reboot has not been tested")
+            else:
+                self.finished.emit(self.host_idx, 'unknown' if not self.profiles else 'warning', error)
+        except Exception as exc:
+            self.finished.emit(self.host_idx, 'warning', 'Recovery check failed: ' + str(exc))
+
+
+class RecoveryIdentifyWorker(QObject):
+    finished = Signal(int, object, str)
+
+    def __init__(self, host_idx, host, profiles):
+        super().__init__()
+        self.host_idx, self.host, self.profiles = host_idx, host, profiles
+
+    def run(self):
+        try:
+            match, error = recovery_identity.identify(self.host, self.profiles)
+            self.finished.emit(self.host_idx, match, error)
+        except Exception as exc:
+            self.finished.emit(self.host_idx, None, type(exc).__name__ + ': ' + str(exc))
+
+
+class RecoverySetupWorker(QObject):
+    finished = Signal(int, object, str)
+
+    def __init__(self, host_idx, host, user, profiles, ssh_alias):
+        super().__init__()
+        self.host_idx, self.host, self.user, self.profiles, self.ssh_alias = host_idx, host, user, profiles, ssh_alias
+
+    def run(self):
+        try:
+            self.finished.emit(self.host_idx, recovery_setup.provision(self.host, self.user, self.profiles, self.ssh_alias), '')
+        except Exception as exc:
+            self.finished.emit(self.host_idx, None, type(exc).__name__ + ': ' + str(exc))
+
+
+class StatusIndicator(QFrame):
+    COLORS = {'ok': '#22c55e', 'warning': '#f59e0b', 'error': '#ef4444', 'unknown': '#94a3b8'}
+
+    def __init__(self, title):
+        super().__init__()
+        self.title = title
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(7, 2, 7, 2)
+        layout.setSpacing(5)
+        self.lamp = QLabel('●')
+        self.label = QLabel(title)
+        layout.addWidget(self.lamp)
+        layout.addWidget(self.label)
+        layout.addStretch()
+        self.setStyleSheet('QFrame {background:#111827; border:1px solid #253349; border-radius:6px;} QLabel {border:0;}')
+        self.set_status('unknown', 'Waiting for data')
+
+    def set_status(self, state, detail):
+        state = state if state in self.COLORS else 'unknown'
+        self.lamp.setStyleSheet('color:' + self.COLORS[state] + '; font-size:13px;')
+        self.label.setText(self.title + ' · ' + {'ok':'OK', 'warning':'Warning', 'error':'Error', 'unknown':'Unknown'}[state])
+        self.label.setStyleSheet('color:#e2e8f0; font-size:11px;')
+        self.setToolTip(detail)
+        self.status_detail = {'state': state, 'detail': detail}
 
 
 # ── Sparkline ─────────────────────────────────────────────────────────────────
@@ -817,6 +917,10 @@ class Dashboard(QWidget):
         self._host_idx = 0
         self._thread   = None
         self._fetcher  = None
+        self._last_metrics = None
+        self._last_metrics_host = None
+        self._last_error = None
+        self._last_received_at = None
 
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
@@ -838,6 +942,12 @@ class Dashboard(QWidget):
 
         self._build_ui()
 
+        self._recovery_thread = None
+        self.recovery_timer = QTimer(self)
+        self.recovery_timer.timeout.connect(self._probe_recovery)
+        self.recovery_timer.start(30000)
+        self._probe_recovery()
+
         self.timer = QTimer(self)
         self.timer.timeout.connect(self._trigger_fetch)
         self.timer.start(REFRESH_MS)
@@ -845,6 +955,34 @@ class Dashboard(QWidget):
 
     def _build_ui(self):
         root = self._root
+
+        root.addWidget(section_label('DIAGNOSTICS AND RECOVERY'))
+        self.status_indicators = {}
+        health_grid = QGridLayout()
+        health_grid.setSpacing(6)
+        checks = [('sample', 'OS samples'), ('cpu', 'CPU temperature'), ('memory', 'Memory'),
+                  ('disk', 'Filesystem space'), ('filesystem', 'Filesystem mode'), ('nvme', 'NVMe controller'), ('smart', 'NVMe SMART'),
+                  ('internet', 'Internet probe'), ('ssh', 'SSH service'), ('power', 'Power / throttle'),
+                  ('docker', 'Docker'), ('recovery', 'Recovery service')]
+        for i, (key, title) in enumerate(checks):
+            indicator = StatusIndicator(title)
+            self.status_indicators[key] = indicator
+            health_grid.addWidget(indicator, i // 3, i % 3)
+        root.addLayout(health_grid)
+        hint = QLabel('Hover over an indicator for details. Unknown means the check could not verify health.')
+        hint.setStyleSheet('color:#94a3b8; font-size:11px;')
+        root.addWidget(hint)
+        actions = QHBoxLayout()
+        self.reboot_button = QPushButton('Emergency reboot')
+        self.reboot_button.setStyleSheet('color:white; background:#9f1239; padding:8px 14px; border-radius:5px;')
+        self.reboot_button.clicked.connect(self._reboot)
+        actions.addWidget(self.reboot_button)
+        self.debug_button = QPushButton('Save diagnostics…')
+        self.debug_button.setStyleSheet('color:white; background:#254563; padding:8px 14px; border-radius:5px;')
+        self.debug_button.clicked.connect(self._save_diagnostics)
+        actions.addWidget(self.debug_button)
+        actions.addStretch()
+        root.addLayout(actions)
 
         root.addWidget(section_label("SYSTEM"))
         sys_grid = QGridLayout()
@@ -922,6 +1060,7 @@ class Dashboard(QWidget):
     def _trigger_fetch(self):
         if self._thread and self._thread.isRunning():
             return
+        self._fetch_host_idx = self._host_idx
         self._thread  = QThread()
         self._fetcher = Fetcher(self._current_url())
         self._fetcher.moveToThread(self._thread)
@@ -933,7 +1072,14 @@ class Dashboard(QWidget):
         self._thread.start()
 
     def _on_data(self, d: dict):
+        if self._fetch_host_idx != self._host_idx:
+            return
         self.header.set_online(True)
+        self._last_metrics = d
+        self._last_metrics_host = self._host_idx
+        self._last_received_at = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        self._last_error = None
+        self._update_indicators(d)
 
         mapping = {
             "cpu":        d.get("cpu"),
@@ -968,6 +1114,8 @@ class Dashboard(QWidget):
             self.freq_tile.set_text(f"{freq} MHz")
 
         thr = d.get("throttle", {})
+        if not thr:
+            self.throttle_tile.clear()
         if thr:
             issues = []
             if thr.get("under_voltage_now"):  issues.append("Under-voltage!")
@@ -1018,8 +1166,15 @@ class Dashboard(QWidget):
             d.get("docker", []), exporter.get("docker_state_available", True),
             exporter.get("docker_stats_stale", []))
 
-    def _on_fail(self):
+    def _on_fail(self, error):
+        if self._fetch_host_idx != self._host_idx:
+            return
         self.header.set_online(False)
+        self._last_error = error
+        for indicator in self.status_indicators.values():
+            if indicator is not self.status_indicators['recovery']:
+                indicator.set_status('unknown', 'Metrics unavailable; current state cannot be verified')
+        self.status_indicators['sample'].set_status('error', self._last_error)
         for tile in self.tiles.values():
             tile.set_offline()
         self.uptime_tile.clear()
@@ -1030,8 +1185,211 @@ class Dashboard(QWidget):
             tile.clear()
         self.docker_table.clear()
 
+    def _update_indicators(self, d):
+        def show(key, state, detail):
+            self.status_indicators[key].set_status(state, detail)
+        exp = d.get('exporter') or {}
+        sampled = exp.get('sampled_at')
+        age = time.time() - sampled if isinstance(sampled, (int, float)) else None
+        fresh = age is not None and -30 <= age <= 30
+        sample_state = 'unknown' if age is None or age < -30 else ('ok' if fresh else 'error')
+        show('sample', sample_state, 'Sample age: ' + (f'{age:.1f}s' if age is not None else 'unknown') + '; checks metrics sampling only, not overall OS health')
+        if not fresh:
+            for key in self.status_indicators:
+                if key not in ('sample', 'recovery'):
+                    show(key, 'unknown', 'Current status cannot be verified from an old or undated sample')
+            return
+        def threshold(key, value, warning, danger, label, suffix):
+            if not isinstance(value, (int, float)):
+                show(key, 'unknown', label + ' unavailable')
+            else:
+                show(key, 'error' if value >= danger else ('warning' if value >= warning else 'ok'), f'{label}: {value:.1f}{suffix}')
+        threshold('cpu', d.get('cpu_temp'), 75, 80, 'CPU temperature', '°C')
+        threshold('memory', d.get('ram'), 90, 95, 'RAM used', '%')
+        threshold('disk', d.get('disk_used'), 80, 95, 'Root filesystem used (not a storage health test)', '%')
+        thr = d.get('throttle') or {}
+        issues = [key for key in ('under_voltage_now', 'throttled_now', 'freq_capped_now', 'soft_temp_limit_now') if thr.get(key)]
+        show('power', 'unknown' if not thr else ('error' if issues else 'ok'), 'Current flags: ' + (', '.join(issues) if issues else ('none' if thr else 'unavailable')))
+        docker = exp.get('docker_state_available')
+        show('docker', 'ok' if docker is True else 'unknown', 'Docker query succeeded' if docker is True else 'Docker query unavailable; may not be installed or accessible')
+        diag = d.get('diagnostics') or {}
+        diag_time = diag.get('sampled_at')
+        diag_age = time.time() - diag_time if isinstance(diag_time, (int, float)) else None
+        for key in ('filesystem', 'nvme', 'smart', 'internet', 'ssh'):
+            item = diag.get(key) or {}
+            if diag_age is None or diag_age < -30 or diag_age > 90:
+                show(key, 'unknown', 'Diagnostic probe unavailable or stale; update the Pi exporter if needed')
+            else:
+                show(key, item.get('state', 'unknown'), item.get('detail', 'Probe unavailable'))
+
+    def _save_diagnostics(self):
+        host = HOSTS[self._host_idx]
+        filename, _ = QFileDialog.getSaveFileName(self, 'Save diagnostics', 'rpi-diagnostics.json', 'JSON files (*.json)')
+        if not filename:
+            return
+        report = {'saved_at_utc': datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                  'host': {k: host.get(k) for k in ('label', 'host', 'port', 'protocol')},
+                  'note': 'Contains host address and container names; may include last known metrics if offline.',
+                  'last_successful_sample_received_at_utc': self._last_received_at,
+                  'connection_error': self._last_error,
+                  'indicators': {k: v.status_detail for k, v in self.status_indicators.items()},
+                  'metrics': self._last_metrics if self._last_metrics_host == self._host_idx else None}
+        try:
+            with open(filename, 'w', encoding='utf-8') as stream:
+                json.dump(report, stream, indent=2, ensure_ascii=False)
+            QMessageBox.information(self, 'Diagnostics saved', 'Saved to ' + filename)
+        except OSError as exc:
+            QMessageBox.warning(self, 'Save failed', str(exc))
+
+    def _probe_recovery(self):
+        if self._recovery_thread and self._recovery_thread.isRunning():
+            return
+        self._recovery_thread = QThread()
+        self._recovery_probe = RecoveryProbe(self._host_idx, HOSTS[self._host_idx]['host'], recovery_identity.collect_profiles(cfg, HOSTS))
+        self._recovery_probe.moveToThread(self._recovery_thread)
+        self._recovery_thread.started.connect(self._recovery_probe.run)
+        self._recovery_probe.finished.connect(self._recovery_checked)
+        self._recovery_probe.finished.connect(self._recovery_thread.quit)
+        self._recovery_thread.start()
+
+    def _recovery_checked(self, host_idx, state, detail):
+        if host_idx == self._host_idx:
+            self.status_indicators['recovery'].set_status(state, detail)
+
+    def _reboot(self):
+        self.reboot_button.setEnabled(False)
+        self._identify_thread = QThread()
+        self._identify_worker = RecoveryIdentifyWorker(self._host_idx, HOSTS[self._host_idx]['host'], recovery_identity.collect_profiles(cfg, HOSTS))
+        self._identify_worker.moveToThread(self._identify_thread)
+        self._identify_thread.started.connect(self._identify_worker.run)
+        self._identify_worker.finished.connect(self._identified_for_reboot)
+        self._identify_worker.finished.connect(self._identify_thread.quit)
+        self._identify_thread.start()
+
+    def _identified_for_reboot(self, host_idx, c, error):
+        self.reboot_button.setEnabled(True)
+        if host_idx != self._host_idx:
+            return
+        if not c:
+            host = HOSTS[host_idx]
+            answer = QMessageBox.question(self, 'Device not verified',
+                error + '\n\nNo reboot will be sent without a verified device identity. '
+                'If this Pi has not yet been registered, try one-time setup using SSH? '
+                'This may install the recovery service or reuse an existing installation. '
+                'No reboot is sent during setup.')
+            if answer != QMessageBox.Yes:
+                return
+            user, ok = QInputDialog.getText(self, 'SSH account', 'SSH username on the Pi currently at this address:', text=host.get('ssh_user', ''))
+            if not ok or not user.strip():
+                return
+            ssh_target, ok = QInputDialog.getText(self, 'SSH target',
+                'SSH address or configured SSH alias for this physical Pi. If both Pis share an IP, use a distinct SSH alias with its trusted host key:', text=host['host'])
+            if not ok or not ssh_target.strip():
+                return
+            name, ok = QInputDialog.getText(self, 'Name this Pi', 'Give this physical Pi a distinct name (for example Local Pi):')
+            if not ok or not name.strip():
+                return
+            self._setup_device_name = name.strip()
+            self.reboot_button.setEnabled(False)
+            self._setup_thread = QThread()
+            self._setup_worker = RecoverySetupWorker(host_idx, host['host'], user.strip(), recovery_identity.collect_profiles(cfg, HOSTS), ssh_target.strip())
+            self._setup_worker.moveToThread(self._setup_thread)
+            self._setup_thread.started.connect(self._setup_worker.run)
+            self._setup_worker.finished.connect(self._setup_finished)
+            self._setup_worker.finished.connect(self._setup_thread.quit)
+            self._setup_thread.start()
+            return
+        try:
+            expected = os.path.abspath(os.path.join('recovery_credentials', 'devices', c['device_id']))
+            if os.path.dirname(os.path.abspath(c['server_ca'])) != expected:
+                # Preserve the old working set and register a portable copy by device ID.
+                c = recovery_setup.make_portable(c)
+                self._save_recovery_device(host_idx, c)
+        except Exception as exc:
+            QMessageBox.warning(self, 'Certificate storage needs attention',
+                'The Pi was verified, but its credentials could not be saved in the portable folder. '
+                'No reboot was sent. ' + str(exc))
+            return
+        name = c.get('device_name', 'Pi')
+        answer = QMessageBox.question(self, 'Confirm device and reboot',
+            f"Verified device: {name}\nDevice ID: {c['device_id'][:16]}\nAddress: {HOSTS[host_idx]['host']}\n\n"
+            'This immediately resets that Pi without a normal shutdown. Unsaved data may be lost. Continue?')
+        if answer != QMessageBox.Yes:
+            return
+        self.reboot_button.setEnabled(False)
+        self._reboot_thread = QThread()
+        self._rebooter = Rebooter(c)
+        self._rebooter.moveToThread(self._reboot_thread)
+        self._reboot_thread.started.connect(self._rebooter.run)
+        self._rebooter.finished.connect(self._reboot_finished)
+        self._rebooter.finished.connect(self._reboot_thread.quit)
+        self._reboot_thread.start()
+
+    def _setup_finished(self, host_idx, recovery, error):
+        self.reboot_button.setEnabled(True)
+        if error:
+            QMessageBox.warning(self, 'Automatic setup failed',
+                error + '\n\nTry these steps:\n'
+                '1. Verify the selected Pi and connect to it with SSH from your PC.\n'
+                '2. Check that key login works without a password prompt and that sudo -n true succeeds.\n'
+                '3. Check that port 8767 is reachable over the chosen VPN or trusted LAN.\n'
+                '4. Follow RECOVERY_SETUP.md in the project folder for manual installation.\n\n'
+                'A failed attempt may leave files on the Pi; do not delete or overwrite them blindly. '
+                'Share this error if you need help checking them.')
+            return
+        try:
+            recovery['device_name'] = self._setup_device_name
+            self._save_recovery_device(host_idx, recovery)
+        except Exception as exc:
+            QMessageBox.warning(self, 'Setup needs attention',
+                'The service was installed, but the dashboard could not save its configuration: ' + str(exc) +
+                '\nClient certificates are in the recovery_credentials folder. See RECOVERY_SETUP.md.')
+            return
+        self._probe_recovery()
+        QMessageBox.information(self, 'Recovery setup complete',
+            'The service and client certificates were configured. No reboot was sent. '
+            'Check the Recovery service indicator. When it is green, press Emergency reboot again to test it; '
+            'the next press asks for confirmation before rebooting.')
+
+    def _save_recovery_device(self, host_idx, recovery):
+        with open('config.json', encoding='utf-8') as stream:
+            new_config = json.load(stream)
+        hosts = new_config.get('hosts', [])
+        if not hosts and host_idx == 0 and new_config.get('rpi', {}).get('host') == HOSTS[0].get('host'):
+            new_config['hosts'] = [dict(HOSTS[0])]
+            hosts = new_config['hosts']
+        if host_idx >= len(hosts) or hosts[host_idx].get('host') != HOSTS[host_idx].get('host'):
+            raise ValueError('Host configuration changed during setup; device was not saved')
+        devices = new_config.setdefault('recovery_devices', [])
+        devices[:] = [item for item in devices if item.get('device_id') != recovery['device_id']]
+        devices.append(recovery)
+        config_dir = os.path.abspath('.')
+        with tempfile.NamedTemporaryFile('w', encoding='utf-8', dir=config_dir, delete=False, suffix='.tmp') as stream:
+            temporary = stream.name
+            json.dump(new_config, stream, indent=2, ensure_ascii=False)
+            stream.write('\n')
+            stream.flush()
+            os.fsync(stream.fileno())
+        try:
+            os.replace(temporary, os.path.join(config_dir, 'config.json'))
+        finally:
+            if os.path.exists(temporary):
+                os.unlink(temporary)
+        cfg['recovery_devices'] = devices
+
+    def _reboot_finished(self, message):
+        self.reboot_button.setEnabled(True)
+        QMessageBox.information(self, 'Emergency reboot', message)
+
     def _on_host_change(self, idx: int):
         self._host_idx = idx
+        self._last_metrics = None
+        self._last_metrics_host = None
+        self._last_error = None
+        self._last_received_at = None
+        for indicator in self.status_indicators.values():
+            indicator.set_status('unknown', 'Waiting for data from selected Pi')
+        self._probe_recovery()
         for tile in self.tiles.values():
             tile.set_offline()
         self.uptime_tile.clear()

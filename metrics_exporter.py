@@ -31,8 +31,10 @@ import logging
 import glob
 import os
 import select
+import socket
+import shutil
 
-VERSION = "2.8"
+VERSION = "2.9.1"
 SAMPLE_INTERVAL = 3
 SSD_INTERVAL = 60
 DOCKER_STATE_INTERVAL = 6
@@ -259,6 +261,14 @@ def stopped_containers(states=None):
 # ── Helpers ───────────────────────────────────────────────────────────────────
 
 def cpu_temp():
+    # A kernel sensor can still respond when the vcgencmd executable cannot run.
+    try:
+        with open('/sys/class/thermal/thermal_zone0/temp') as sensor:
+            value = float(sensor.read().strip()) / 1000.0
+        if -40 <= value <= 150:
+            return round(value, 1)
+    except (OSError, ValueError):
+        pass
     try:
         out = subprocess.check_output(["vcgencmd", "measure_temp"], timeout=COMMAND_TIMEOUT).decode()
         return float(out.split("=")[1].replace("'C\n", ""))
@@ -405,6 +415,70 @@ _snapshot = None
 _snapshot_lock = threading.Lock()
 _ssd_value = None
 _ssd_lock = threading.Lock()
+_diagnostics_lock = threading.Lock()
+_diagnostics = {}
+
+
+def _diagnostic_worker():
+    """Independent, bounded probes; no writes to the storage being inspected."""
+    global _diagnostics
+    while True:
+        results = {'sampled_at': time.time()}
+        try:
+            results['system'] = {'kernel_release': os.uname().release, 'process_count': len(psutil.pids())}
+        except (OSError, AttributeError):
+            results['system'] = {}
+        try:
+            readonly = bool(os.statvfs('/').f_flag & os.ST_RDONLY)
+            results['filesystem'] = {'state': 'error' if readonly else 'ok',
+                                     'detail': 'Root filesystem is ' + ('read-only' if readonly else 'read-write') + '; not a disk integrity check'}
+        except (OSError, AttributeError):
+            results['filesystem'] = {'state': 'unknown', 'detail': 'Root filesystem mount state unavailable'}
+        try:
+            with socket.create_connection(('1.1.1.1', 443), timeout=2):
+                results['internet'] = {'state': 'ok', 'detail': 'TCP to 1.1.1.1:443 succeeded'}
+        except OSError as exc:
+            results['internet'] = {'state': 'warning', 'detail': 'TCP to 1.1.1.1:443 failed: ' + type(exc).__name__}
+        try:
+            proc = subprocess.run(['systemctl', 'is-active', 'ssh'], capture_output=True, text=True, timeout=2)
+            service = proc.stdout.strip() or 'unknown'
+            results['ssh'] = {'state': 'ok' if service == 'active' else 'warning',
+                              'detail': 'SSH service: ' + service + '; this does not test login'}
+        except (OSError, subprocess.SubprocessError):
+            results['ssh'] = {'state': 'unknown', 'detail': 'SSH service state unavailable'}
+        devices = sorted(glob.glob('/sys/class/nvme/nvme[0-9]*'))
+        if not devices:
+            results['nvme'] = {'state': 'unknown', 'detail': 'No NVMe controller found'}
+        else:
+            states = []
+            for path in devices:
+                try:
+                    with open(os.path.join(path, 'state')) as stream:
+                        states.append(stream.read().strip())
+                except OSError:
+                    states.append('unknown')
+            state = 'ok' if all(v == 'live' for v in states) else ('warning' if 'unknown' in states else 'error')
+            results['nvme'] = {'state': state, 'detail': 'Controller state: ' + ', '.join(states)}
+            # SMART usually requires smartctl and additional permissions. Unknown is not healthy.
+            smart = {'state': 'unknown', 'detail': 'SMART unavailable; smartctl may be missing or access denied'}
+            device = '/dev/' + os.path.basename(devices[0])
+            smartctl = shutil.which('smartctl') or next((p for p in ('/usr/sbin/smartctl', '/sbin/smartctl') if os.path.isfile(p)), None)
+            if smartctl:
+                # Try direct access first, then non-interactive sudo if already configured.
+                for command in ([smartctl, '-j', '-H', device], ['sudo', '-n', smartctl, '-j', '-H', device]):
+                    try:
+                        proc = subprocess.run(command, capture_output=True, text=True, timeout=3)
+                        report = json.loads(proc.stdout)
+                        passed = report.get('smart_status', {}).get('passed')
+                        if isinstance(passed, bool):
+                            smart = {'state': 'ok' if passed else 'error', 'detail': 'SMART overall health ' + ('passed' if passed else 'failed')}
+                            break
+                    except (OSError, subprocess.SubprocessError, ValueError):
+                        pass
+            results['smart'] = smart
+        with _diagnostics_lock:
+            _diagnostics = results
+        time.sleep(30)
 
 
 def _ssd_worker():
@@ -451,6 +525,8 @@ def _collect_metrics(states):
             containers.extend(stopped_containers(states))
     with _ssd_lock:
         ssd = _ssd_value
+    with _diagnostics_lock:
+        diagnostics = dict(_diagnostics)
     memory = psutil.virtual_memory()
     disk_usage = psutil.disk_usage("/")
     swap = psutil.swap_memory()
@@ -468,6 +544,7 @@ def _collect_metrics(states):
         "disk_read": rd, "disk_write": wr, "net_rx": rx, "net_tx": tx,
         "uptime": format_uptime(time.time() - psutil.boot_time()),
         "throttle": throttle_flags(), "wifi": wifi_signal(), "docker": containers,
+        "diagnostics": diagnostics,
         "exporter": {"version": VERSION, "sampled_at": time.time(),
                      "docker_state_available": states is not None, "docker_stats_stale": stale},
     }
@@ -505,6 +582,7 @@ def metrics():
 
 def start_background_workers():
     _start_docker_stream()
+    threading.Thread(target=_diagnostic_worker, daemon=True, name="diagnostic-sampler").start()
     threading.Thread(target=_ssd_worker, daemon=True, name="ssd-sampler").start()
     threading.Thread(target=_sampler_worker, daemon=True, name="metrics-sampler").start()
 

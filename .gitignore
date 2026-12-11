@@ -19,3 +19,21 @@ blynk_history_*.csv
 config.json
 *.SAMPLE
 *.conf
+**/recovery_credentials*/
+
+# Personal configuration, exported diagnostics, keys and local-only guides.
+.env
+.env.*
+!.env.example
+LOCAL_PI_SETUP.md
+**/*diagnostic*.json
+**/*debug*.json
+**/*.key
+**/*.pem
+**/*.crt
+**/*.p12
+**/*.pfx
+
+# Local build artifacts and the personal dashboard screenshot.
+RPi5_dashboard*.exe
+docs/preview.png
